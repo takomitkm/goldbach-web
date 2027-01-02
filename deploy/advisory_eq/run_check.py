@@ -442,11 +442,15 @@ def join_hint_pairs(lean_pairs, hint_pair_ids, doc, timeout=DEFAULT_TIMEOUT):
     collect_hints: a real parent id or the display label "cross-parent" for a
     synthetic hint. The synthetic label is converted back to the `_CROSS_PARENT`
     sentinel before any routing decision. The two are told apart by
-    CO-OCCURRENCE -- a pair that appears under a real parent named
-    "cross-parent" keeps that parent as its context (and its id for the dedup
+    CO-OCCURRENCE -- a pair whose ids a real parent named "cross-parent"
+    itself carries keeps that parent as its context (and its id for the dedup
     key), while every other label-keyed pair is synthetic; a real
     "cross-parent" parent elsewhere in the document never swallows synthetic
-    routing. Dedup is per (context, pair), so the same id pair
+    routing. That test is evaluated only for label-keyed triples against the
+    precomputed entry-id set of the named parent: scanning the per-id parent
+    lists for every real-parent pair costs N^2(N-1) parent comparisons when N
+    parents share one candidate pair, and `--max-pairs` caps only after this
+    function. Dedup is per (context, pair), so the same id pair
     co-occurring under two parents yields one probe per parent with that
     parent's ordered imports/probe config — never guessed from traversal order.
     Cross-parent pairs were enqueued only under one identical effective
@@ -463,19 +467,24 @@ def join_hint_pairs(lean_pairs, hint_pair_ids, doc, timeout=DEFAULT_TIMEOUT):
     parents_by_pid = {parent["parent_task_id"]: parent for parent in doc["parents"]}
     occurrences = _parent_of(doc)
     stmt_by_id = {item_id: text for item_id, text in manifest_mod.iter_statements(doc)}
+    # Entry ids carried by a real parent named "cross-parent", if the manifest
+    # has one (parse_manifest rejects duplicate parent ids, so there is at
+    # most one). Identity-filtered: no parent dict is ever compared.
+    cross_named = parents_by_pid.get(_CROSS_PARENT_LABEL)
+    cross_ids = (frozenset(item_id
+                           for parent, item_id in _occurrences(doc)
+                           if parent is cross_named)
+                 if cross_named is not None else frozenset())
     seen = {(pair["parent_task_id"], frozenset(pair["ids"])) for pair in lean_pairs}
     out = list(lean_pairs)
     for label, id_i, id_j in hint_pair_ids:
-        # The label "cross-parent" is the synthetic hint's display value; a
-        # real parent with that id is distinguished by CO-OCCURRENCE (the
-        # pair appearing under that parent), never by the id's existence in
-        # the manifest -- a real "cross-parent" parent elsewhere in the
-        # document must not swallow the synthetic routing.
-        cooccurring = any(parent in occurrences[id_i] and parent in occurrences[id_j]
-                          and parent["parent_task_id"] == _CROSS_PARENT_LABEL
-                          for parent in occurrences[id_i])
-        context = (_CROSS_PARENT
-                   if label == _CROSS_PARENT_LABEL and not cooccurring else label)
+        if label != _CROSS_PARENT_LABEL:
+            context = label
+        elif id_i in cross_ids and id_j in cross_ids:
+            # Co-occurring under the real parent of that name: its own context.
+            context = label
+        else:
+            context = _CROSS_PARENT
         key = (context, frozenset((id_i, id_j)))
         if key in seen:
             continue
@@ -1061,6 +1070,29 @@ def _fixture_exit_code(report):
     return 0
 
 
+def _exact_group_hits(scope, local_ids, want_ids, want_reason, matches):
+    """Exact-group rows in `scope` whose local ids cover the expectation.
+
+    `local_ids` is None for a synthetic fixture doc with no declared parents
+    (legacy whole-row match). Otherwise each group's ids are intersected with
+    the case's own declared ids: a pinned pair requires both ids inside that
+    intersection, an unpinned exact level requires at least two distinct local
+    ids. `want_reason` is checked through the caller's `matches` predicate.
+    """
+    hits = []
+    for index, row in scope:
+        if local_ids is None:
+            covers = (sorted(row["child_ids"]) == sorted(want_ids)
+                      if want_ids is not None else True)
+        else:
+            shared = set(row["child_ids"]) & local_ids
+            covers = (set(want_ids) <= shared) if want_ids is not None \
+                else len(shared) >= 2
+        if covers and matches(row, "exact", want_reason):
+            hits.append(index)
+    return hits
+
+
 def _check_expectations(fixture_doc, report):
     """Compare fixture expectations with achieved levels; never a Lean verdict.
 
@@ -1069,6 +1101,16 @@ def _check_expectations(fixture_doc, report):
     is required when one parent intentionally mixes outcomes, e.g. the
     witness-scope fixture (exact duplicate, weaker premise, free-variable
     premise) -- "some row was unknown" would not prove anything there.
+
+    `exact` rows are digest groups, not pairs: one row can list three or more
+    ids, and the same text re-listed under another parent relabels the row
+    `cross-parent`. So an exact expectation is matched against the group's
+    ids INTERSECTED with the ids this case's own parent declares -- a pinned
+    pair requires both its ids inside that intersection, an unpinned exact
+    level requires at least two distinct local ids in the group. This keeps an
+    unrelated duplicate elsewhere in the matrix from turning a satisfied
+    expectation into `got: ["none"]`. Every other level is a real pair row and
+    keeps the strict whole-row match under the case's own parent label.
 
     An expectation of bare `unknown` (no reason) means "the probes ran and told
     us nothing", so a row whose reason shows the pair was never checked
@@ -1093,6 +1135,17 @@ def _check_expectations(fixture_doc, report):
     # Reasons a bare `unknown` never absorbs: never checked, tooling broken,
     # or checked but never reaching a verdict.
     not_bare_unknown = NON_VERDICT_REASONS | UNFINISHED_REASONS
+    # Ids each case's own parent declares, for the digest-group intersection.
+    # Built once from the fixture document, not from the report: a group that
+    # spans parents carries their union as its child_ids, and the row label
+    # becomes `cross-parent`, so the report alone cannot say which ids belong
+    # to this case. When the fixture document declares no parents at all (a
+    # synthetic unit-test doc), an entry is absent and the legacy whole-row
+    # match stands instead.
+    local_ids_by_parent = {}
+    if fixture_doc.get("parents"):
+        for parent, item_id in _occurrences(fixture_doc):
+            local_ids_by_parent.setdefault(parent["parent_task_id"], set()).add(item_id)
 
     def reason_of(row):
         reason = row.get("detail", {}).get("reason")
@@ -1105,18 +1158,49 @@ def _check_expectations(fixture_doc, report):
             return reason_of(row) == want_reason
         return reason_of(row) not in not_bare_unknown
 
+    all_rows = list(enumerate(report["pairs"]))
     for case, expected in sorted(expectations.items()):
         parent_id = f"fixture-{case}"
-        rows = [(index, row) for index, row in enumerate(report["pairs"])
+        rows = [(index, row) for index, row in all_rows
                 if row["parent_task_id"] == parent_id]
+        # None when the fixture document declares no ids for this case's parent
+        # (a synthetic doc driving a unit test): the digest groups are then
+        # unknowable and the legacy whole-row match stands.
+        local_ids = local_ids_by_parent.get(parent_id)
+        if local_ids is None:
+            exact_scope = rows
+        else:
+            # Candidate rows for an exact expectation: this parent's own rows
+            # plus the synthetic `cross-parent` groups (a shared text is still
+            # an exact finding for this parent). A row is in scope when its
+            # group ids INTERSECT this parent's declared ids -- never the whole
+            # row, which a duplicate under any other parent could grow or
+            # relabel.
+            exact_scope = [(index, row) for index, row in all_rows
+                           if row["parent_task_id"]
+                           in (parent_id, _CROSS_PARENT_LABEL)
+                           and set(row["child_ids"]) & local_ids]
+
+        def exact_hits(want_ids, want_reason, scope=exact_scope,
+                       ids=local_ids, ok=matches):
+            return _exact_group_hits(scope, ids, want_ids, want_reason, ok)
+
         if expected["pairs"]:
             for want in expected["pairs"]:
                 want_ids = sorted(want["ids"])
                 want_reason = want.get("reason")
-                got = [(index, row) for index, row in rows
-                       if sorted(row["child_ids"]) == want_ids]
-                hits = [index for index, row in got
-                        if matches(row, want["level"], want_reason)]
+                if want["level"] == "exact":
+                    got = ([row for _index, row in rows
+                            if sorted(row["child_ids"]) == want_ids]
+                           if local_ids is None
+                           else [row for _index, row in exact_scope])
+                    hits = exact_hits(want_ids, want_reason)
+                else:
+                    got = [row for _index, row in rows
+                           if sorted(row["child_ids"]) == want_ids]
+                    hits = [index for index, row in rows
+                            if sorted(row["child_ids"]) == want_ids
+                            and matches(row, want["level"], want_reason)]
                 if want_reason:
                     # Every row that satisfies this pin is a countable one: the
                     # pin names the unfinished reason as the expected outcome.
@@ -1130,13 +1214,18 @@ def _check_expectations(fixture_doc, report):
                         "expected": want["level"]
                         + (f":{want['reason']}" if want.get("reason") else ""),
                         "got": [f"{row['check_level']}:{reason_of(row)}"
-                                for _index, row in got]
+                                for row in got]
                         or ["none"],
                     })
             continue
         want_level, want_reason = expected["level"], expected.get("reason")
-        hits = [index for index, row in rows
-                if matches(row, want_level, want_reason)]
+        if want_level == "exact":
+            got_rows = [row for _index, row in exact_scope]
+            hits = exact_hits(None, want_reason)
+        else:
+            got_rows = [row for _index, row in rows]
+            hits = [index for index, row in rows
+                    if matches(row, want_level, want_reason)]
         if want_reason:
             pinned.update(hits)
         if hits:
@@ -1145,7 +1234,7 @@ def _check_expectations(fixture_doc, report):
             mismatches.append({
                 "case": case,
                 "expected": want_level + (f":{want_reason}" if want_reason else ""),
-                "got": sorted({row["check_level"] for _index, row in rows}) or ["none"],
+                "got": sorted({row["check_level"] for row in got_rows}) or ["none"],
             })
     check = {"pass": passed, "fail": len(mismatches), "mismatches": mismatches}
     unfinished = [index for index, row in enumerate(report["pairs"])

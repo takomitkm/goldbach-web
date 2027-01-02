@@ -25,6 +25,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from deploy.advisory_eq import manifest as manifest_mod
 from deploy.advisory_eq import report as report_mod
 from deploy.advisory_eq import run_check
 
@@ -442,6 +443,129 @@ class BadCliInputTests(unittest.TestCase):
                                   "--out", str(Path(tmp) / "r.json"),
                                   "--probe-dir", str(Path(tmp) / "probes")])
             self.assertEqual(code, 1)
+
+
+class ExactDigestGroupMatchingTests(unittest.TestCase):
+    """`exact` rows are digest groups, not pairs -- match them by intersection.
+
+    Review thread 5120698800 pinned two shapes where the whole-row match made
+    an unrelated duplicate flip a satisfied expectation to `got: ["none"]`:
+
+    1. a third byte-identical candidate grows the group to three ids, so a
+       pinned pair no longer equals the row;
+    2. one candidate re-listed under ANOTHER parent relabels the whole group
+       `cross-parent`, so the case's own parent has no rows at all.
+
+    Both are the same root cause: `exact` groups are built globally per digest
+    (run_check lines 367-395), so the row's id list and label are a function of
+    the whole document, not of the case. The fix intersects the group's ids
+    with the ids the case's own parent declares. These rows come from the real
+    `collect_hints`, never hand-built, so a change to the grouping rules shows
+    up here rather than in a fixture that only matches the current shape.
+    """
+
+    @staticmethod
+    def _doc(parents, fixtures):
+        return {"schema": "advisory-eq/manifest@1",
+                "fixtures": fixtures, "parents": parents}
+
+    def _rows(self, doc):
+        manifest_mod.parse_manifest(doc)
+        rows, _pairs, _inc = run_check.collect_hints(doc)
+        return rows
+
+    def test_pinned_exact_survives_a_third_local_duplicate(self):
+        # Shape 1: fx20-d repeats fx20-c's text under the same parent, so the
+        # exact row lists three ids while the pin names two.
+        doc = self._doc(
+            [{"parent_task_id": "fixture-20", "statement": "P",
+              "candidates": [{"task_id": "fx20-c", "statement": "P"},
+                             {"task_id": "fx20-d", "statement": "P"}]}],
+            [{"case": "20", "expect_pairs": [
+                {"ids": ["fx20-c", "fixture-20"], "level": "exact"}]}])
+        report = {"pairs": self._rows(doc)}
+        check = run_check._check_expectations(doc, report)
+        self.assertEqual(check, {"pass": 1, "fail": 0, "mismatches": []})
+        self.assertEqual(run_check._fixture_exit_code(
+            {**report, "expectation_check": check}), 0)
+
+    def test_level_exact_survives_a_cross_parent_relabel(self):
+        # Shape 2: fx99-a re-lists fx01-a's text under another parent, moving
+        # the group's label off fixture-01 entirely.
+        doc = self._doc(
+            [{"parent_task_id": "fixture-01",
+              "candidates": [{"task_id": "fx01-a", "statement": "T"},
+                             {"task_id": "fx01-b", "statement": "T"}]},
+             {"parent_task_id": "fixture-99",
+              "candidates": [{"task_id": "fx99-a", "statement": "T"}]}],
+            [{"case": "01", "expect_level": "exact"}])
+        report = {"pairs": self._rows(doc)}
+        self.assertEqual([row["parent_task_id"] for row in report["pairs"]],
+                         ["cross-parent"])  # the group really did move
+        check = run_check._check_expectations(doc, report)
+        self.assertEqual(check, {"pass": 1, "fail": 0, "mismatches": []})
+        self.assertEqual(run_check._fixture_exit_code(
+            {**report, "expectation_check": check}), 0)
+
+    def test_a_pin_naming_a_foreign_id_still_mismatches(self):
+        # No relaxation: fx99-a sits in the same digest group but belongs to no
+        # local pair this case declares, so a pin naming it stays unmet.
+        doc = self._doc(
+            [{"parent_task_id": "fixture-01",
+              "candidates": [{"task_id": "fx01-a", "statement": "T"},
+                             {"task_id": "fx01-b", "statement": "T"}]},
+             {"parent_task_id": "fixture-99",
+              "candidates": [{"task_id": "fx99-a", "statement": "T"}]}],
+            [{"case": "01", "expect_pairs": [
+                {"ids": ["fx01-a", "fx99-a"], "level": "exact"}]}])
+        report = {"pairs": self._rows(doc)}
+        check = run_check._check_expectations(doc, report)
+        self.assertEqual(check["pass"], 0)
+        self.assertEqual(check["fail"], 1)
+        self.assertEqual(check["mismatches"][0]["pair"], ["fx01-a", "fx99-a"])
+
+    def test_level_exact_needs_two_local_ids_not_one_plus_a_foreign(self):
+        # Only one of the group's ids is this case's own: the case has no
+        # byte-identical pair of its own, so the expectation is not met.
+        doc = self._doc(
+            [{"parent_task_id": "fixture-01",
+              "candidates": [{"task_id": "fx01-a", "statement": "T"}]},
+             {"parent_task_id": "fixture-99",
+              "candidates": [{"task_id": "fx99-a", "statement": "T"},
+                             {"task_id": "fx99-b", "statement": "T"}]}],
+            [{"case": "01", "expect_level": "exact"}])
+        report = {"pairs": self._rows(doc)}
+        check = run_check._check_expectations(doc, report)
+        self.assertEqual(check["pass"], 0)
+        self.assertEqual(check["fail"], 1)
+
+    def test_exact_reason_pin_still_applies_inside_the_group(self):
+        # The reason half of the contract is untouched: an exact group carries
+        # no reason, so a pinned non-null reason cannot be satisfied by it.
+        doc = self._doc(
+            [{"parent_task_id": "fixture-20", "statement": "P",
+              "candidates": [{"task_id": "fx20-c", "statement": "P"}]}],
+            [{"case": "20", "expect_pairs": [
+                {"ids": ["fx20-c", "fixture-20"], "level": "exact",
+                 "reason": "not-defeq"}]}])
+        report = {"pairs": self._rows(doc)}
+        check = run_check._check_expectations(doc, report)
+        self.assertEqual(check["fail"], 1)
+
+    def test_synthetic_doc_without_parents_keeps_whole_row_match(self):
+        # Guard (not fix): unit-driven fixture docs declare no parents, so no
+        # local id table exists and the legacy whole-row match must stand --
+        # including its strictness (a three-id row does not satisfy a two-id
+        # pin when the document says nothing about which ids are local).
+        doc = {"fixtures": [{"case": "20", "expect_pairs": [
+            {"ids": ["fx20-c", "fixture-20"], "level": "exact"}]}]}
+        rows = [report_mod.pair_row("fixture-20", "premise-vs-parent",
+                                    "fixture-20", "fx20-c", "exact", None,
+                                    "P", "P")]
+        rows[0]["child_ids"] = ["fixture-20", "fx20-c", "fx20-d"]
+        check = run_check._check_expectations(doc, {"pairs": rows})
+        self.assertEqual(check["fail"], 1)
+        self.assertEqual(check["mismatches"][0]["got"], ["none"])
 
 
 if __name__ == "__main__":

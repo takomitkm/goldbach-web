@@ -803,6 +803,45 @@ class CrossParentIdCollisionTests(unittest.TestCase):
         self.assertEqual(joined[0]["relation"], "explicit-pair")
         self.assertEqual(joined[0]["parent_task_id"], "cross-parent")
 
+    def test_real_parent_labels_never_scan_occurrence_lists(self):
+        # Review thread 5120637022: with N parents all carrying the same pair
+        # A/B (digit-masked twin), collect_hints emits N real-parent hint
+        # triples labeled P0..P(N-1). The old co-occurrence guard ran
+        # `any(parent in occurrences[id_i] and parent in occurrences[id_j] ...)`
+        # BEFORE checking the label, costing O(N^3) parent-dict comparisons
+        # (62,400 / 505,600 / 4,070,400 at N=40/80/160) even though none of
+        # those labels is the special "cross-parent" display value.
+        #
+        # Count comparisons deterministically via a counting parent dict
+        # instead of timing the run: wall-clock ceilings are not portable CI
+        # assertions, while the equality-comparison count is exact. Every
+        # occurrence handed to join_hint_pairs carries a CountingDict parent;
+        # the OLD code compared those dicts inside `any(...)`, the fixed code
+        # never does for a real-parent label.
+        n = 40
+        parents = [parent(f"P{k}", [("A", "1 = 1"), ("B", "2 = 2")])
+                   for k in range(n)]
+        doc = manifest(parents)
+        manifest_mod.parse_manifest(doc)
+        hints = run_check.collect_hints(doc)[1]
+        self.assertEqual(len(hints), n)
+        self.assertTrue(all(label != "cross-parent" for label, _, _ in hints))
+
+        comparisons = [0]
+
+        class CountingDict(dict):
+            def __eq__(self, other):
+                comparisons[0] += 1
+                return super().__eq__(other)
+
+        real_occurrences = list(run_check._occurrences(doc))
+        counted = [(CountingDict(p), tid) for p, tid in real_occurrences]
+        with mock.patch.object(run_check, "_occurrences",
+                               side_effect=lambda _doc: iter(counted)):
+            joined = run_check.join_hint_pairs([], hints, doc)
+        self.assertEqual(len(joined), n)
+        self.assertEqual(comparisons[0], 0)
+
 
 class RunWiringTests(unittest.TestCase):
     def run_no_lean(self, doc, extra_args=()):
